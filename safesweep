@@ -1,0 +1,42 @@
+#!/bin/bash
+
+# User-facing SafeSweep entrypoint for macOS. Python remains an internal runtime
+# detail; launch.py owns the isolated environment and hash-locked dependencies.
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+    SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    case "$SOURCE" in
+        /*) ;;
+        *) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+    esac
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+LAUNCHER="$ROOT/launch.py"
+
+if [ ! -f "$LAUNCHER" ]; then
+    printf 'SafeSweep launcher error: %s is missing. Keep the release files together.\n' "$LAUNCHER" >&2
+    exit 2
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 "$LAUNCHER" "$@"
+fi
+
+if command -v uv >/dev/null 2>&1; then
+    exec uv run --no-project --python 3.12 python "$LAUNCHER" "$@"
+fi
+
+if command -v python >/dev/null 2>&1 \
+    && python -c 'import sys; raise SystemExit(sys.version_info[0] != 3)' >/dev/null 2>&1; then
+    exec python "$LAUNCHER" "$@"
+fi
+
+cat >&2 <<'EOF'
+SafeSweep launcher error: Python 3 or uv is required.
+Install Python 3.11+ from https://www.python.org/downloads/ or install uv,
+then run ./safesweep again. No environment activation is needed.
+EOF
+exit 2

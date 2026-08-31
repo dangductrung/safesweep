@@ -1,0 +1,32 @@
+# Private local material
+/macos-storage-scan-optimization-agent-guide.md
+.env
+.env.*
+!.env.example
+
+# Local runtimes and installed packages
+.venv/
+.safesweep-runtime/
+site-packages/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Test, type-check, and coverage state
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# Build artifacts
+build/
+dist/
+*.whl
+
+# Editor and operating-system state
+.DS_Store
+.idea/
+.vscode/

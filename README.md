@@ -1,0 +1,266 @@
+# SafeSweep
+
+SafeSweep is an interactive storage scanner and cleanup planner for macOS and Windows. It inventories rebuildable caches, developer runtimes, stale temporary data, managed storage, and optional project build output before any cleanup is allowed.
+
+## Safety model
+
+- Every scan is read-only.
+- Cleanup is available only through the interactive review screen.
+- Ordinary files are moved to macOS Trash or the Windows Recycle Bin, never permanently deleted by SafeSweep.
+- Irreversible runtime actions use official managers such as `simctl` or `avdmanager`; they are never preselected.
+- Exact paths, commands, estimated sizes, impact, and blockers are shown before execution.
+- Paths, process state, symlinks/reparse points, ownership, overlap, and manager inventories are checked again immediately before cleanup.
+- SafeSweep never requests `sudo` or administrator access, empties Trash/Recycle Bin, or uploads scan data.
+
+## Requirements
+
+- macOS 13+ or Windows 10/11.
+- Python 3.11+ or [`uv`](https://docs.astral.sh/uv/).
+- Internet access on the first run to install hash-locked dependencies.
+- An interactive terminal such as Terminal.app, iTerm2, Windows Terminal, PowerShell, or a modern IDE terminal.
+
+## Run SafeSweep
+
+Keep the release or repository files together. No environment activation or separate installation command is required.
+
+### macOS
+
+```bash
+./safesweep
+```
+
+If the executable bit was lost while unpacking the files:
+
+```bash
+chmod +x safesweep
+./safesweep
+```
+
+### Windows
+
+```powershell
+.\safesweep.cmd
+```
+
+The platform entrypoint creates a private `.safesweep-runtime`, verifies the locked dependencies in `requirements.lock`, and starts the TUI. Later runs reuse that runtime.
+
+## TUI controls
+
+| Input | Action |
+| --- | --- |
+| Up / Down or `j` / `k` | Move between candidates |
+| Left / Right or `h` / `l` | Change the recommendation filter |
+| Space | Select or clear the focused cleanable item |
+| Enter | Open complete details for the focused item |
+| `a` | Select recommended recoverable items |
+| `n` | Clear the current selection |
+| `c` | Review the selected cleanup plan |
+| `r` | Run a new read-only scan |
+| `?` | Open help |
+| `q` | Quit |
+| Mouse wheel | Scroll tables and detail views |
+| Left click | Focus rows, toggle selection cells, and press buttons |
+
+Advice-only, protected, incomplete, or process-blocked items cannot be selected. Close the named application and rescan instead of cleaning a live cache.
+
+## Cleanup workflow
+
+1. Run a read-only scan.
+2. Review each candidate's recommendation, impact, estimated size, blockers, and exact targets.
+3. Select recoverable cache items or separately choose an irreversible official-manager action.
+4. Press `c` to open the exact cleanup plan.
+5. Review every listed path and command.
+6. Press **Execute reviewed plan**. No typed confirmation phrase is required.
+7. SafeSweep repeats all safety and process checks before executing any action. A failed preflight disables execution.
+8. Review the result and receipt, then close the plan to rescan.
+
+Items moved to Trash or the Recycle Bin still occupy disk space. Inspect them and empty Trash/Recycle Bin yourself only when satisfied.
+
+## Read-only commands
+
+Show all options:
+
+```bash
+./safesweep --help
+```
+
+Print a human-readable scan without opening the TUI:
+
+```bash
+./safesweep scan
+```
+
+Emit JSON with the home directory redacted:
+
+```bash
+./safesweep scan --json --redact-home
+```
+
+Write JSON to a new file:
+
+```bash
+./safesweep scan --json --redact-home --output scan.json
+```
+
+SafeSweep refuses to overwrite an existing output file. Cleanup is deliberately unavailable from non-interactive commands.
+
+On Windows, replace `./safesweep` with `.\safesweep.cmd` in every command.
+
+## Optional scan modes
+
+### Personal-data sizing
+
+```bash
+./safesweep --deep
+```
+
+This measures common personal folders but reports them as Advice only. Desktop, Documents, Downloads, media folders, and cloud storage are never selected for cleanup.
+
+### Generated project output
+
+```bash
+./safesweep --projects
+./safesweep --projects --project-root "$HOME/Projects"
+```
+
+A project target is eligible only when all of these checks pass:
+
+1. Git reports it as untracked.
+2. Git reports it as ignored.
+3. A path component has a known generated name such as `node_modules`, `target`, `dist`, `.venv`, or `Pods`.
+4. The target is not a symlink or reparse point.
+5. The target is not source control state, an environment file, a key, a certificate, or credential-like data.
+
+Generated project output is classified as Review and is moved to Trash/Recycle Bin.
+
+## Scan coverage
+
+### Cross-platform
+
+- npm, pnpm, Yarn, Vite, webpack, Turbo, Parcel, ESLint, and Prettier caches.
+- pip, uv, Poetry, Ruff, and mypy caches.
+- Go, Gradle, Maven, Cargo, Playwright, and model caches.
+- Android AVD, NDK, and Emulator system-image storage.
+- Optional Git-ignored generated project output.
+
+### macOS
+
+- Xcode DerivedData, indexes, device support, and protected archives.
+- Simulator runtimes, unavailable devices, and dyld cache.
+- Homebrew and CocoaPods downloads.
+- Browser and Electron cache-only paths.
+- Stale per-user temporary items and logs.
+- Inactive code-sign clones after an open-file check.
+- Time Machine snapshots, swap, Docker storage, and legacy Intel Homebrew as advice-only observations.
+
+### Windows
+
+- Stale `%TEMP%` children, crash dumps, and Windows Error Reporting data.
+- DirectX shader, Visual Studio, NuGet, browser, and Electron caches.
+- Windows Update, Delivery Optimization, and system temporary storage as advice-only observations.
+- Docker Desktop and WSL virtual disks as advice-only observations.
+- Hibernation, paging, swap, and optional `Windows.old` storage as system-managed advice.
+
+SafeSweep does not directly remove system snapshots, operating-system assets, cloud files, application databases, credentials, VHDX files, Windows servicing data, or protected production artifacts.
+
+## Recommendation levels
+
+| Level | Meaning | Default selection |
+| --- | --- | --- |
+| Recommended | Rebuildable cache with limited next-run cost | Selected only for recoverable Trash/Recycle Bin actions |
+| Review | Rebuildable but potentially expensive or state-removing | Not selected |
+| Advice | Important or system-managed storage | Never selectable |
+| Keep | Evidence indicates the item should remain | Never selectable |
+
+A directory name such as `cache`, `temp`, `staging`, or `backup` is not sufficient evidence by itself. Cleanup targets come from the built-in catalog or from verified Git-ignored project output.
+
+## Configuration
+
+Show the active configuration:
+
+```bash
+./safesweep config show
+```
+
+Print the default configuration path or create a new configuration file:
+
+```bash
+./safesweep config path
+./safesweep config init
+```
+
+Use a specific configuration file:
+
+```bash
+./safesweep --config /path/to/config.toml
+```
+
+Example:
+
+```toml
+[scan]
+minimum_bytes = 1048576
+workers = 4
+stale_temp_days = 7
+stale_log_days = 30
+deep = false
+projects = false
+excluded_paths = ["/path/to/excluded"]
+project_roots = ["/path/to/projects"]
+```
+
+Configuration can narrow scans, change thresholds, add exclusions, or specify project roots. It cannot add cleanup targets or commands, and it cannot disable safety checks.
+
+## Cleanup receipts
+
+Show the latest receipt:
+
+```bash
+./safesweep report
+```
+
+Print it as JSON or list retained receipt files:
+
+```bash
+./safesweep report --json
+./safesweep report --list
+```
+
+Receipts are stored locally with restricted permissions. The newest 20 receipts are retained.
+
+## Troubleshooting
+
+- **Interactive mode needs a terminal:** use `./safesweep scan` for redirected or automated output.
+- **Permission denied or incomplete measurement:** SafeSweep reports a scan gap and blocks cleanup for that target; it does not elevate itself.
+- **Running-process blocker:** close the named application and run a fresh scan.
+- **First-run dependency failure:** confirm network access and rerun the same platform entrypoint.
+- **Trash did not increase free space immediately:** empty Trash/Recycle Bin manually after reviewing its contents.
+
+## Development
+
+Create the development environment and run the checks:
+
+```bash
+uv sync --all-groups
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy
+uv run pytest
+```
+
+Run the package directly during development:
+
+```bash
+uv run safesweep --help
+uv run safesweep scan --json --redact-home
+```
+
+Tests use isolated temporary trees and injected Trash/command adapters. They do not clean the development machine.
+
+## Known limitations
+
+- Reported size is an estimate. Filesystem clones, compression, sparse files, live writes, and Trash retention can affect measured reclaimed space.
+- Folders requiring Full Disk Access or administrator privileges may be incomplete and remain blocked.
+- Browser and Electron scanning is limited to known cache subdirectories.
+- Windows-owned cleanup remains advice-only.
+- Cloud placeholders and download state must be managed through Finder, OneDrive, or the relevant cloud provider.

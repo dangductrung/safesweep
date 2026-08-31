@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "safesweep"
+version = "0.1.0"
+description = "Evidence-first, interactive storage scanner and safe cleanup planner for macOS and Windows"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "SafeSweep contributors" }]
+dependencies = [
+  "platformdirs>=4.3,<5",
+  "psutil>=7.0,<8",
+  "rich>=14.2,<15",
+  "send2trash>=1.8.3,<2",
+  "textual>=8.2,<9",
+]
+
+[project.scripts]
+safesweep = "safesweep.cli:main"
+
+[dependency-groups]
+dev = [
+  "mypy>=1.17,<2",
+  "pytest>=8.4,<9",
+  "pytest-asyncio>=1.1,<2",
+  "types-psutil>=7.0,<8",
+  "types-Send2Trash>=1.8,<2",
+  "ruff>=0.12,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/safesweep"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+packages = ["safesweep"]
