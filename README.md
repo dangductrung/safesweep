@@ -19,9 +19,27 @@ SafeSweep is an interactive storage scanner and cleanup planner for macOS and Wi
 - Internet access on the first run to install hash-locked dependencies.
 - An interactive terminal such as Terminal.app, iTerm2, Windows Terminal, PowerShell, or a modern IDE terminal.
 
+### No Python installed?
+
+The source release still needs a runtime bootstrap. If Python is unavailable, install `uv` first; `uv` can provision the managed Python runtime used by SafeSweep.
+
+macOS:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+Reopen the terminal after installation and run the normal platform entrypoint. A machine with neither Python nor `uv` cannot start the current source release.
+
 ## Run SafeSweep
 
-Keep the release or repository files together. No environment activation or separate installation command is required.
+Once Python or `uv` is available, keep the release or repository files together. No environment activation or project installation command is required.
 
 ### macOS
 
@@ -43,6 +61,18 @@ chmod +x safesweep
 ```
 
 The platform entrypoint creates a private `.safesweep-runtime`, verifies the locked dependencies in `requirements.lock`, and starts the TUI. Later runs reuse that runtime.
+
+## Screenshots
+
+The screenshots use synthetic paths and sample scan results; they contain no data from a real machine.
+
+### Scan overview
+
+![SafeSweep scan overview showing recommendations, sizes, actions, and exact-target details](docs/images/safesweep-overview.png)
+
+### Cleanup plan
+
+![SafeSweep cleanup plan showing reviewed targets and the explicit execution button](docs/images/safesweep-cleanup-plan.png)
 
 ## TUI controls
 
