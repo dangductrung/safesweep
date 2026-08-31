@@ -3,17 +3,26 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-from safesweep.commands import MACOS_LSOF, MACOS_XCRUN, CommandRunner, run_command
+from safesweep.commands import (
+    MACOS_LSOF,
+    MACOS_SFLTOOL,
+    MACOS_XCRUN,
+    CommandRunner,
+    run_command,
+)
 from safesweep.config import ScanConfig
 from safesweep.filesystem import snapshot_path
 from safesweep.formatting import parse_human_bytes
 from safesweep.models import (
     ActionKind,
     Candidate,
+    LaunchAgentAction,
     ManagerAction,
     ManagerKind,
     Recommendation,
@@ -33,6 +42,23 @@ class SimulatorRuntime:
     size: int
     image_path: str
     last_used: str
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchPlist:
+    label: str
+    executable_path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundRegistration:
+    user_id: int
+    name: str
+    kind: str
+    disposition: str
+    identifier: str
+    url: str
+    executable_path: str
 
 
 _RUNTIME_HEADER = re.compile(
@@ -57,6 +83,11 @@ def scan_macos_special(
     candidates.extend(simulator_candidates)
     warnings.extend(simulator_warnings)
     candidates.extend(_scan_code_sign_clones(roots, config, runner, warnings))
+    background_candidates, background_warnings = scan_macos_background_items(
+        roots, config, runner=runner
+    )
+    candidates.extend(background_candidates)
+    warnings.extend(background_warnings)
 
     snapshot_result = runner(("tmutil", "listlocalsnapshots", "/"), timeout=8)
     if snapshot_result.ok:
@@ -483,3 +514,336 @@ def _version_tuple(value: str) -> tuple[int, ...]:
 
 def _valid_uuid(value: str) -> bool:
     return bool(re.fullmatch(r"[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}", value))
+
+
+def scan_macos_background_items(
+    roots: PlatformRoots,
+    config: ScanConfig,
+    *,
+    runner: CommandRunner = run_command,
+) -> tuple[list[Candidate], list[str]]:
+    """Find broken launch plists and enabled registrations without mutating macOS state."""
+
+    candidates: list[Candidate] = []
+    warnings: list[str] = []
+    user_id = _current_user_id()
+    observed_plists: set[str] = set()
+    launch_roots: list[tuple[Path, str]] = [(roots.home / "Library" / "LaunchAgents", "user")]
+    if roots.program_data is not None:
+        launch_roots.extend(
+            [
+                (roots.program_data / "LaunchAgents", "system agent"),
+                (roots.program_data / "LaunchDaemons", "system daemon"),
+            ]
+        )
+
+    for launch_root, scope in launch_roots:
+        if not launch_root.is_dir():
+            continue
+        try:
+            plists = sorted(launch_root.glob("*.plist"), key=lambda path: path.name.casefold())
+        except OSError as error:
+            warnings.append(f"Cannot inventory {launch_root}: {error}")
+            continue
+        for plist_path in plists:
+            observed_plists.add(os.path.normcase(os.path.abspath(plist_path)))
+            try:
+                item = read_launch_plist(plist_path)
+            except (OSError, plistlib.InvalidFileException, ValueError) as error:
+                warnings.append(f"Cannot parse launch item {plist_path}: {error}")
+                continue
+            if item is None or os.path.lexists(item.executable_path):
+                continue
+            snapshot = snapshot_path(
+                plist_path,
+                allowed_root=launch_root,
+                excluded_paths=config.excluded_paths,
+            )
+            if snapshot is None:
+                warnings.append(f"Could not safely measure launch item: {plist_path}")
+                continue
+
+            app_bundle = _direct_application_bundle(item.executable_path, roots)
+            confirmed_user_orphan = (
+                scope == "user"
+                and user_id > 0
+                and app_bundle is not None
+                and not os.path.lexists(app_bundle)
+            )
+            digest = hashlib.sha256(
+                f"{scope}:{plist_path}".encode("utf-8", errors="surrogateescape")
+            ).hexdigest()[:12]
+            if confirmed_user_orphan:
+                action = LaunchAgentAction(
+                    label=item.label,
+                    plist_path=plist_path.absolute(),
+                    executable_path=item.executable_path,
+                    user_id=user_id,
+                )
+                candidates.append(
+                    Candidate(
+                        id=f"mac-orphan-launch-agent-{digest}",
+                        title=f"Orphaned user launch agent: {item.label}",
+                        category="Background Items",
+                        recommendation=Recommendation.REVIEW,
+                        action=ActionKind.TRASH,
+                        reason=(
+                            f"The registered executable is missing and its top-level app "
+                            f"bundle is absent: {item.executable_path}"
+                        ),
+                        impact=(
+                            "The removed app will no longer start this service at login. "
+                            "Reinstalling the app may recreate the launch agent."
+                        ),
+                        targets=(snapshot,),
+                        launch_agent_action=action,
+                        blocked_reason=validate_user_launch_agent_action(action, roots),
+                        advice=(
+                            "SafeSweep revalidates the plist, unloads this exact user service "
+                            "with launchctl, then moves only the plist to Trash."
+                        ),
+                    )
+                )
+                continue
+
+            if scope == "user":
+                impact = (
+                    "This may be a broken custom service or a shared updater. "
+                    "Automatic removal could disable an application that is still installed."
+                )
+                advice = (
+                    "Confirm which application owns this label. SafeSweep keeps ambiguous "
+                    "user launch items advice-only."
+                )
+            else:
+                impact = (
+                    "System-wide launch items can affect every user and may rely on privileged "
+                    "helpers or an application-specific uninstaller."
+                )
+                advice = (
+                    "Use the owning application's uninstaller or reinstall it before removal. "
+                    "SafeSweep never elevates or changes system launch directories."
+                )
+            candidates.append(
+                Candidate(
+                    id=f"mac-broken-launch-item-{digest}",
+                    title=f"Broken {scope} launch item: {item.label}",
+                    category="Background Items",
+                    recommendation=Recommendation.ADVICE,
+                    action=ActionKind.ADVICE,
+                    reason=(
+                        f"The launch plist points to a missing executable: {item.executable_path}"
+                    ),
+                    impact=impact,
+                    targets=(snapshot,),
+                    advice=advice,
+                )
+            )
+
+    inventory = runner((MACOS_SFLTOOL, "dumpbtm"), timeout=15, parse_locale=True)
+    if inventory.ok:
+        candidates.extend(
+            _missing_background_registrations(
+                parse_background_registrations(inventory.stdout),
+                user_id=user_id,
+                observed_plists=observed_plists,
+            )
+        )
+    elif not inventory.not_found:
+        warnings.append("macOS background-item registration inventory failed or timed out")
+    return candidates, warnings
+
+
+def parse_background_registrations(text: str) -> list[BackgroundRegistration]:
+    records: list[BackgroundRegistration] = []
+    user_id: int | None = None
+    fields: dict[str, str] | None = None
+
+    def flush() -> None:
+        nonlocal fields
+        if user_id is None or fields is None:
+            return
+        kind = fields.get("Type", "").partition(" (")[0].strip().casefold()
+        records.append(
+            BackgroundRegistration(
+                user_id=user_id,
+                name=_nonnull(fields.get("Name", "")),
+                kind=kind,
+                disposition=fields.get("Disposition", ""),
+                identifier=_nonnull(fields.get("Identifier", "")),
+                url=_nonnull(fields.get("URL", "")),
+                executable_path=_nonnull(fields.get("Executable Path", "")),
+            )
+        )
+        fields = None
+
+    section_pattern = re.compile(r"^ Records for UID (?P<uid>-?\d+)\s*:")
+    item_pattern = re.compile(r"^ #\d+:\s*$")
+    kept_fields = {
+        "Name",
+        "Type",
+        "Disposition",
+        "Identifier",
+        "URL",
+        "Executable Path",
+    }
+    for raw_line in text.splitlines():
+        if section := section_pattern.match(raw_line):
+            flush()
+            user_id = int(section.group("uid"))
+            continue
+        if item_pattern.match(raw_line):
+            flush()
+            fields = {}
+            continue
+        if fields is None:
+            continue
+        key, separator, value = raw_line.strip().partition(":")
+        if separator and key in kept_fields:
+            fields[key] = value.strip()
+    flush()
+    return records
+
+
+def read_launch_plist(path: Path) -> LaunchPlist | None:
+    with path.open("rb") as handle:
+        payload = plistlib.load(handle)
+    if not isinstance(payload, dict):
+        return None
+    label = payload.get("Label")
+    program = payload.get("Program")
+    if not isinstance(program, str) or not program:
+        arguments = payload.get("ProgramArguments")
+        program = (
+            arguments[0]
+            if isinstance(arguments, list) and arguments and isinstance(arguments[0], str)
+            else ""
+        )
+    if (
+        not isinstance(label, str)
+        or not label
+        or "\x00" in label
+        or not program
+        or "\x00" in program
+    ):
+        return None
+    executable = Path(program)
+    if not executable.is_absolute() or ".." in executable.parts:
+        return None
+    return LaunchPlist(label=label, executable_path=executable)
+
+
+def validate_user_launch_agent_action(
+    action: LaunchAgentAction,
+    roots: PlatformRoots,
+) -> str:
+    user_id = _current_user_id()
+    launch_root = (roots.home / "Library" / "LaunchAgents").absolute()
+    plist_path = action.plist_path.absolute()
+    if user_id <= 0 or action.user_id != user_id:
+        return "launch-agent cleanup is allowed only for the current non-root user"
+    if plist_path.parent != launch_root or plist_path.suffix.casefold() != ".plist":
+        return "launch-agent plist escaped the current user's LaunchAgents directory"
+    try:
+        item_stat = plist_path.stat(follow_symlinks=False)
+    except OSError as error:
+        return f"cannot inspect launch-agent plist: {error}"
+    if item_stat.st_uid != user_id:
+        return "launch-agent plist is not owned by the current user"
+    try:
+        current = read_launch_plist(plist_path)
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        return f"cannot reparse launch-agent plist: {error}"
+    if current is None:
+        return "launch-agent plist no longer has one absolute executable"
+    if current.label != action.label or current.executable_path != action.executable_path:
+        return "launch-agent label or executable changed after the scan; rescan required"
+    if os.path.lexists(action.executable_path):
+        return "launch executable now exists; rescan required"
+    app_bundle = _direct_application_bundle(action.executable_path, roots)
+    if app_bundle is None:
+        return "missing top-level application ownership is not proven"
+    if os.path.lexists(app_bundle):
+        return "parent application now exists; rescan required"
+    return ""
+
+
+def _missing_background_registrations(
+    registrations: list[BackgroundRegistration],
+    *,
+    user_id: int,
+    observed_plists: set[str],
+) -> list[Candidate]:
+    candidates: list[Candidate] = []
+    seen_paths: set[str] = set()
+    for registration in registrations:
+        if (
+            registration.user_id != user_id
+            or registration.kind not in {"app", "login item"}
+            or "enabled" not in registration.disposition.casefold()
+        ):
+            continue
+        path = _absolute_file_url(registration.url)
+        if path is None:
+            continue
+        normalized = os.path.normcase(os.path.abspath(path))
+        if normalized in observed_plists or normalized in seen_paths or os.path.lexists(path):
+            continue
+        seen_paths.add(normalized)
+        digest = hashlib.sha256(
+            f"{registration.identifier}:{path}".encode("utf-8", errors="surrogateescape")
+        ).hexdigest()[:12]
+        name = registration.name or registration.identifier or path.name
+        candidates.append(
+            Candidate(
+                id=f"mac-stale-background-registration-{digest}",
+                title=f"Stale background registration: {name}",
+                category="Background Items",
+                recommendation=Recommendation.ADVICE,
+                action=ActionKind.ADVICE,
+                reason=(
+                    "macOS still has an enabled background/login registration, "
+                    f"but its absolute item path is missing: {path}"
+                ),
+                impact=(
+                    "The stale record can remain visible in Login Items, but resetting the "
+                    "entire background database would also affect valid applications."
+                ),
+                advice=(
+                    "Review System Settings > General > Login Items. SafeSweep does not call "
+                    "the destructive private background-database reset command."
+                ),
+            )
+        )
+    return candidates
+
+
+def _direct_application_bundle(executable: Path, roots: PlatformRoots) -> Path | None:
+    for application_root in (
+        roots.volume_root / "Applications",
+        roots.home / "Applications",
+    ):
+        try:
+            relative = executable.relative_to(application_root)
+        except ValueError:
+            continue
+        if relative.parts and relative.parts[0].casefold().endswith(".app"):
+            return application_root / relative.parts[0]
+    return None
+
+
+def _absolute_file_url(value: str) -> Path | None:
+    parsed = urlparse(value)
+    if parsed.scheme.casefold() != "file" or parsed.netloc not in {"", "localhost"}:
+        return None
+    path = Path(unquote(parsed.path))
+    return path if path.is_absolute() else None
+
+
+def _nonnull(value: str) -> str:
+    return "" if value == "(null)" else value
+
+
+def _current_user_id() -> int:
+    getuid = getattr(os, "getuid", None)
+    return int(getuid()) if getuid is not None else -1

@@ -6,7 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+MACOS_LAUNCHCTL = "/bin/launchctl"
 MACOS_LSOF = "/usr/sbin/lsof"
+MACOS_SFLTOOL = "/usr/bin/sfltool"
 MACOS_XCRUN = "/usr/bin/xcrun"
 
 

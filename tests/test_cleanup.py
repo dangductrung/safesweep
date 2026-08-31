@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,11 +15,12 @@ from safesweep.cleanup import (
     execute_cleanup,
     preflight_cleanup,
 )
-from safesweep.commands import MACOS_XCRUN, CommandResult
+from safesweep.commands import MACOS_LAUNCHCTL, MACOS_XCRUN, CommandResult
 from safesweep.filesystem import snapshot_path
 from safesweep.models import (
     ActionKind,
     Candidate,
+    LaunchAgentAction,
     ManagerAction,
     ManagerKind,
     PlatformKind,
@@ -423,3 +425,156 @@ def test_exact_simctl_manager_action_is_revalidated_and_verified(
     assert calls.count((MACOS_XCRUN, "simctl", "runtime", "delete", _OLD_ID)) == 1
     assert receipt.results[0].success
     assert "verified absent" in receipt.results[0].message
+
+
+def test_orphan_user_launch_agent_is_unloaded_then_trashed(roots_factory, tmp_path: Path) -> None:
+    roots, candidate, _executable = _launch_agent_candidate(roots_factory)
+    assert candidate.launch_agent_action is not None
+    action = candidate.launch_agent_action
+    state = {"loaded": True}
+    calls: list[tuple[str, ...]] = []
+
+    def runner(
+        args: Sequence[str],
+        *,
+        timeout: float = 10,
+        parse_locale: bool = False,
+    ) -> CommandResult:
+        del timeout, parse_locale
+        argv = tuple(args)
+        calls.append(argv)
+        if argv == (
+            MACOS_LAUNCHCTL,
+            "print",
+            f"gui/{action.user_id}/{action.label}",
+        ):
+            if state["loaded"]:
+                return CommandResult(argv, 0, "service = {\n}", "")
+            return CommandResult(argv, 113, "", "Could not find service")
+        if argv == action.command:
+            state["loaded"] = False
+            return CommandResult(argv, 0, "", "")
+        return CommandResult(argv, 127, "", "unexpected", not_found=True)
+
+    quarantine = tmp_path / "launch-agent-quarantine"
+    quarantine.mkdir()
+    moved_to = quarantine / action.plist_path.name
+
+    def fake_trash(value: str) -> None:
+        shutil.move(value, moved_to)
+
+    receipt, _path = execute_cleanup(
+        _report(roots, candidate),
+        roots,
+        [candidate],
+        runner=runner,
+        trash=fake_trash,
+        process_provider=lambda: set(),
+        receipt_directory=tmp_path / "receipts",
+    )
+
+    assert not state["loaded"]
+    assert not action.plist_path.exists()
+    assert moved_to.exists()
+    assert calls.count(action.command) == 1
+    assert receipt.results[0].success
+    assert receipt.results[0].paths == (str(action.plist_path),)
+    assert "Unloaded with launchctl" in receipt.results[0].message
+
+
+def test_launchctl_failure_keeps_orphan_plist_in_place(roots_factory, tmp_path: Path) -> None:
+    roots, candidate, _executable = _launch_agent_candidate(roots_factory)
+    assert candidate.launch_agent_action is not None
+    action = candidate.launch_agent_action
+    trash_calls: list[str] = []
+
+    def runner(
+        args: Sequence[str],
+        *,
+        timeout: float = 10,
+        parse_locale: bool = False,
+    ) -> CommandResult:
+        del timeout, parse_locale
+        argv = tuple(args)
+        if argv == (
+            MACOS_LAUNCHCTL,
+            "print",
+            f"gui/{action.user_id}/{action.label}",
+        ):
+            return CommandResult(argv, 0, "service = {\n}", "")
+        if argv == action.command:
+            return CommandResult(argv, 5, "", "Input/output error")
+        return CommandResult(argv, 127, "", "unexpected", not_found=True)
+
+    receipt, _path = execute_cleanup(
+        _report(roots, candidate),
+        roots,
+        [candidate],
+        runner=runner,
+        trash=trash_calls.append,
+        process_provider=lambda: set(),
+        receipt_directory=tmp_path / "receipts",
+    )
+
+    assert not receipt.results[0].success
+    assert "could not unload" in receipt.results[0].message
+    assert trash_calls == []
+    assert action.plist_path.exists()
+
+
+def test_restored_app_blocks_launch_agent_cleanup(roots_factory, unavailable_runner) -> None:
+    roots, candidate, executable = _launch_agent_candidate(roots_factory)
+    write_sized(executable)
+
+    failures = preflight_cleanup(
+        [candidate],
+        roots,
+        runner=unavailable_runner,
+        process_provider=lambda: set(),
+    )
+
+    assert any("executable now exists" in failure.reason for failure in failures)
+    assert candidate.targets[0].path.exists()
+
+
+def _launch_agent_candidate(roots_factory):
+    if os.getuid() == 0:
+        pytest.skip("launch-agent cleanup is intentionally disabled for root")
+    roots = roots_factory(PlatformKind.MACOS)
+    plist_path = roots.home / "Library" / "LaunchAgents" / "com.example.removed.plist"
+    executable = (
+        roots.volume_root
+        / "Applications"
+        / "Removed Tool.app"
+        / "Contents"
+        / "MacOS"
+        / "Removed Tool"
+    )
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    with plist_path.open("wb") as handle:
+        plistlib.dump(
+            {
+                "Label": "com.example.removed",
+                "ProgramArguments": [str(executable), "--background"],
+            },
+            handle,
+        )
+    snapshot = snapshot_path(plist_path, allowed_root=plist_path.parent)
+    assert snapshot is not None
+    candidate = Candidate(
+        id="orphan-launch-agent",
+        title="Orphaned user launch agent",
+        category="Background Items",
+        recommendation=Recommendation.REVIEW,
+        action=ActionKind.TRASH,
+        reason="Fixture app is absent",
+        impact="Fixture service stops",
+        targets=(snapshot,),
+        launch_agent_action=LaunchAgentAction(
+            label="com.example.removed",
+            plist_path=plist_path.absolute(),
+            executable_path=executable,
+            user_id=os.getuid(),
+        ),
+    )
+    return roots, candidate, executable

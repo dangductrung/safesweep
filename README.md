@@ -8,9 +8,10 @@ SafeSweep is an interactive storage scanner and cleanup planner for macOS and Wi
 - Cleanup is available only through the interactive review screen.
 - Ordinary files are moved to macOS Trash or the Windows Recycle Bin, never permanently deleted by SafeSweep.
 - Irreversible runtime actions use official managers such as `simctl` or `avdmanager`; they are never preselected.
+- On macOS, a confirmed orphan user LaunchAgent is Review-only: SafeSweep unloads the exact service with `launchctl`, then moves only its plist to Trash.
 - Exact paths, commands, estimated sizes, impact, and blockers are shown before execution.
-- Paths, process state, symlinks/reparse points, ownership, overlap, and manager inventories are checked again immediately before cleanup.
-- SafeSweep never requests `sudo` or administrator access, empties Trash/Recycle Bin, or uploads scan data.
+- Paths, plist contents, service state, process state, symlinks/reparse points, ownership, overlap, and manager inventories are checked again immediately before cleanup.
+- System launch items, ambiguous custom scripts/shared updaters, and background-database records are advice-only; SafeSweep never requests `sudo`, resets the background database, empties Trash/Recycle Bin, or uploads scan data.
 
 ## Requirements
 
@@ -97,7 +98,7 @@ Advice-only, protected, incomplete, or process-blocked items cannot be selected.
 
 1. Run a read-only scan.
 2. Review each candidate's recommendation, impact, estimated size, blockers, and exact targets.
-3. Select recoverable cache items or separately choose an irreversible official-manager action.
+3. Select recoverable cache items, a confirmed orphan user LaunchAgent, or separately choose an irreversible official-manager action.
 4. Press `c` to open the exact cleanup plan.
 5. Review every listed path and command.
 6. Press **Execute reviewed plan**. No typed confirmation phrase is required.
@@ -181,7 +182,23 @@ Generated project output is classified as Review and is moved to Trash/Recycle B
 - Browser and Electron cache-only paths.
 - Stale per-user temporary items and logs.
 - Inactive code-sign clones after an open-file check.
+- Broken per-user and system launch plists, plus enabled macOS background/login registrations whose absolute app path is missing.
 - Time Machine snapshots, swap, Docker storage, and legacy Intel Homebrew as advice-only observations.
+
+#### Background services and login items
+
+SafeSweep inventories `~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`, and the read-only macOS Background Task Management report. A launch item is reported only when its configured executable is an absolute path that no longer exists.
+
+Cleanup is offered only when all of the following are true:
+
+1. The plist is directly inside the current user's `~/Library/LaunchAgents`.
+2. The plist is owned by the current non-root user.
+3. The missing executable belongs to a top-level app bundle that is also absent from `/Applications` or `~/Applications`.
+4. The plist identity, contents, missing app evidence, and current launchd state pass preflight again.
+
+The item is classified as Review and is never preselected. Execution uses `/bin/launchctl bootout` for that exact user plist, verifies the label is no longer loaded, and then moves the plist to Trash. System agents/daemons, missing custom scripts, shared updaters, and stale background-database registrations remain Advice because app ownership is not proven or removal requires an app-specific uninstaller.
+
+Moving an app to Trash does not terminate a helper that is already running: macOS can keep its executable mappings alive even when no launch plist exists. SafeSweep does not kill arbitrary processes; inspect the named process in Activity Monitor, stop it or log out, then rescan its registrations and residue.
 
 ### Windows
 
@@ -263,6 +280,7 @@ Receipts are stored locally with restricted permissions. The newest 20 receipts 
 - **Interactive mode needs a terminal:** use `./safesweep scan` for redirected or automated output.
 - **Permission denied or incomplete measurement:** SafeSweep reports a scan gap and blocks cleanup for that target; it does not elevate itself.
 - **Running-process blocker:** close the named application and run a fresh scan.
+- **Broken background item:** Review the missing executable and owning app shown in details. Only confirmed current-user LaunchAgents are selectable; system and ambiguous entries require the app's uninstaller or manual review.
 - **First-run dependency failure:** confirm network access and rerun the same platform entrypoint.
 - **Trash did not increase free space immediately:** empty Trash/Recycle Bin manually after reviewing its contents.
 

@@ -101,6 +101,35 @@ class ManagerAction:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class LaunchAgentAction:
+    label: str
+    plist_path: Path
+    executable_path: Path
+    user_id: int
+
+    @property
+    def command(self) -> tuple[str, ...]:
+        return (
+            "/bin/launchctl",
+            "bootout",
+            f"gui/{self.user_id}",
+            str(self.plist_path),
+        )
+
+    @property
+    def display_command(self) -> str:
+        return shlex.join(self.command)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "plist_path": str(self.plist_path),
+            "executable_path": str(self.executable_path),
+            "command": list(self.command),
+        }
+
+
 @dataclass(slots=True)
 class Candidate:
     id: str
@@ -112,6 +141,7 @@ class Candidate:
     impact: str
     targets: tuple[PathSnapshot, ...] = ()
     manager_action: ManagerAction | None = None
+    launch_agent_action: LaunchAgentAction | None = None
     advice: str = ""
     estimated_bytes: int = 0
     blocked_reason: str = ""
@@ -130,6 +160,14 @@ class Candidate:
             raise ValueError("manager candidates require a manager action")
         if self.action is ActionKind.ADVICE and self.manager_action is not None:
             raise ValueError("advice candidates cannot carry executable actions")
+        if self.launch_agent_action is not None:
+            if self.action is not ActionKind.TRASH or self.manager_action is not None:
+                raise ValueError("launch-agent cleanup must be a trash-only action")
+            if (
+                len(self.targets) != 1
+                or self.targets[0].path != self.launch_agent_action.plist_path
+            ):
+                raise ValueError("launch-agent cleanup requires its exact plist target")
 
     @property
     def cleanable(self) -> bool:
@@ -171,6 +209,9 @@ class Candidate:
             "partial": self.partial,
             "targets": [target.to_dict(home) for target in self.targets],
             "manager_action": self.manager_action.to_dict() if self.manager_action else None,
+            "launch_agent_action": (
+                self.launch_agent_action.to_dict() if self.launch_agent_action else None
+            ),
         }
 
 

@@ -123,11 +123,19 @@ class CleanupPlanScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         irreversible = any(candidate.irreversible for candidate in self.candidates)
-        warning = (
-            "This plan includes irreversible official-manager deletion."
-            if irreversible
-            else "Every target will move to Trash/Recycle Bin; space returns after you empty it."
+        unloads_services = any(
+            candidate.launch_agent_action is not None for candidate in self.candidates
         )
+        if irreversible:
+            warning = "This plan includes irreversible official-manager deletion."
+        elif unloads_services:
+            warning = (
+                "User launch services will be unloaded before their exact plists move to Trash."
+            )
+        else:
+            warning = (
+                "Every target will move to Trash/Recycle Bin; space returns after you empty it."
+            )
         with Vertical(id="plan-dialog"):
             yield Label("Review exact cleanup plan", id="plan-title")
             yield Static(warning, id="plan-warning", classes="danger" if irreversible else "")
@@ -153,6 +161,23 @@ class CleanupPlanScreen(ModalScreen[bool]):
         table.add_column("Item", key="item", width=42)
         table.add_column("Exact target / command", key="target", width=72)
         for candidate in self.candidates:
+            if candidate.launch_agent_action is not None:
+                table.add_row(
+                    "UNLOAD",
+                    "",
+                    candidate.title,
+                    candidate.launch_agent_action.display_command,
+                    key=f"{candidate.id}:command",
+                )
+                for index, target in enumerate(candidate.targets):
+                    table.add_row(
+                        "TRASH" if index == 0 else "",
+                        format_bytes(target.bytes_used),
+                        "Launch-agent plist" if index == 0 else "Continued target",
+                        str(target.path),
+                        key=f"{candidate.id}:target:{index}",
+                    )
+                continue
             if candidate.manager_action is not None:
                 table.add_row(
                     "DELETE",
@@ -665,6 +690,9 @@ def _candidate_detail_text(candidate: Candidate, *, full: bool) -> Text:
     if candidate.manager_action:
         text.append("\n\nOfficial command: ", "bold red")
         text.append(candidate.manager_action.display_command)
+    if candidate.launch_agent_action:
+        text.append("\n\nUnload command: ", "bold yellow")
+        text.append(candidate.launch_agent_action.display_command)
     if candidate.warnings:
         text.append("\n\nMeasurement warnings:\n", "bold yellow")
         for warning in candidate.warnings:
@@ -680,11 +708,18 @@ def _candidate_detail_text(candidate: Candidate, *, full: bool) -> Text:
                 f"... and {len(candidate.targets) - limit} more; open full details to review.\n"
             )
     if candidate.action is ActionKind.TRASH:
-        text.append(
-            "\nRecoverable action: the OS moves these exact targets to Trash/Recycle Bin. "
-            "No disk space is reclaimed until it is emptied.",
-            "dim",
-        )
+        if candidate.launch_agent_action:
+            text.append(
+                "\nRecoverable action: launchctl unloads this exact user service, then the "
+                "plist moves to Trash. The removed app's other files are untouched.",
+                "dim",
+            )
+        else:
+            text.append(
+                "\nRecoverable action: the OS moves these exact targets to Trash/Recycle Bin. "
+                "No disk space is reclaimed until it is emptied.",
+                "dim",
+            )
     elif candidate.action is ActionKind.MANAGER:
         text.append(
             "\nIrreversible action: the official manager removes this item permanently. "

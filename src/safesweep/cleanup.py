@@ -10,12 +10,19 @@ from pathlib import Path
 
 from send2trash import send2trash as _send2trash
 
-from safesweep.commands import MACOS_LSOF, MACOS_XCRUN, CommandRunner, run_command
+from safesweep.commands import (
+    MACOS_LAUNCHCTL,
+    MACOS_LSOF,
+    MACOS_XCRUN,
+    CommandRunner,
+    run_command,
+)
 from safesweep.models import (
     ActionKind,
     ActionResult,
     Candidate,
     CleanupReceipt,
+    LaunchAgentAction,
     ManagerAction,
     ManagerKind,
     PathSnapshot,
@@ -25,7 +32,7 @@ from safesweep.models import (
 from safesweep.platforms import PlatformRoots
 from safesweep.receipts import save_receipt
 from safesweep.safety import SafetyFailure, SafetyPolicy
-from safesweep.scan_macos import parse_simctl_runtimes
+from safesweep.scan_macos import parse_simctl_runtimes, validate_user_launch_agent_action
 from safesweep.scanner import read_disk_usage, running_process_names
 
 TrashFunction = Callable[[str], None]
@@ -65,23 +72,34 @@ def preflight_cleanup(
             reason = _validate_manager(candidate, roots, runner, running)
             if reason:
                 failures.append(SafetyFailure(Path(candidate.title), reason))
-        elif candidate.action is ActionKind.TRASH and candidate.verify_no_open_files:
-            for target in candidate.targets:
-                result = runner((MACOS_LSOF, "+D", str(target.path)), timeout=6, parse_locale=True)
-                if result.not_found or result.timed_out:
-                    failures.append(
-                        SafetyFailure(target.path, "could not prove that the target is inactive")
+        elif candidate.action is ActionKind.TRASH:
+            if candidate.launch_agent_action is not None:
+                reason = _validate_launch_agent(candidate, roots, runner)
+                if reason:
+                    failures.append(SafetyFailure(Path(candidate.title), reason))
+            if candidate.verify_no_open_files:
+                for target in candidate.targets:
+                    result = runner(
+                        (MACOS_LSOF, "+D", str(target.path)),
+                        timeout=6,
+                        parse_locale=True,
                     )
-                elif result.stderr.strip():
-                    failures.append(
-                        SafetyFailure(target.path, "open-file check returned diagnostics")
-                    )
-                elif result.returncode == 0 and result.stdout.strip():
-                    failures.append(
-                        SafetyFailure(target.path, "target became active after the scan")
-                    )
-                elif result.returncode not in {0, 1}:
-                    failures.append(SafetyFailure(target.path, "open-file check failed"))
+                    if result.not_found or result.timed_out:
+                        failures.append(
+                            SafetyFailure(
+                                target.path, "could not prove that the target is inactive"
+                            )
+                        )
+                    elif result.stderr.strip():
+                        failures.append(
+                            SafetyFailure(target.path, "open-file check returned diagnostics")
+                        )
+                    elif result.returncode == 0 and result.stdout.strip():
+                        failures.append(
+                            SafetyFailure(target.path, "target became active after the scan")
+                        )
+                    elif result.returncode not in {0, 1}:
+                        failures.append(SafetyFailure(target.path, "open-file check failed"))
     return failures
 
 
@@ -159,6 +177,33 @@ def _execute_trash(
     trash: TrashFunction,
     process_provider: ProcessProvider,
 ) -> ActionResult:
+    launch_message = ""
+    if candidate.launch_agent_action is not None:
+        target_failure = policy.validate_snapshot(candidate.targets[0])
+        reason = (
+            target_failure.reason
+            if target_failure is not None
+            else _validate_launch_agent(candidate, policy.roots, runner)
+        )
+        if reason:
+            return ActionResult(
+                candidate_id=candidate.id,
+                title=candidate.title,
+                action=candidate.action,
+                success=False,
+                bytes_planned=0,
+                message=reason,
+            )
+        launch_message, reason = _unload_launch_agent(candidate.launch_agent_action, runner)
+        if reason:
+            return ActionResult(
+                candidate_id=candidate.id,
+                title=candidate.title,
+                action=candidate.action,
+                success=False,
+                bytes_planned=0,
+                message=reason,
+            )
     moved: list[str] = []
     moved_bytes = 0
     errors: list[str] = []
@@ -201,7 +246,7 @@ def _execute_trash(
         moved.append(str(target.path))
         moved_bytes += target.bytes_used
     success = not errors and len(moved) == len(candidate.targets)
-    message = "Moved to Trash/Recycle Bin"
+    message = launch_message or "Moved to Trash/Recycle Bin"
     if errors:
         message = "; ".join(errors)
     return ActionResult(
@@ -213,6 +258,69 @@ def _execute_trash(
         paths=tuple(moved),
         message=message,
     )
+
+
+def _validate_launch_agent(
+    candidate: Candidate,
+    roots: PlatformRoots,
+    runner: CommandRunner,
+) -> str:
+    action = candidate.launch_agent_action
+    if action is None:
+        return "missing launch-agent action"
+    if roots.kind.value != "macos" or action.command[0] != MACOS_LAUNCHCTL:
+        return "launch-agent cleanup is only permitted through launchctl on macOS"
+    reason = validate_user_launch_agent_action(action, roots)
+    if reason:
+        return reason
+    _loaded, reason = _launch_agent_loaded(action, runner)
+    return reason
+
+
+def _unload_launch_agent(
+    action: LaunchAgentAction,
+    runner: CommandRunner,
+) -> tuple[str, str]:
+    loaded, reason = _launch_agent_loaded(action, runner)
+    if reason:
+        return "", reason
+    if not loaded:
+        return "Launchd service was already unloaded; moved plist to Trash", ""
+
+    result = runner(action.command, timeout=15, parse_locale=True)
+    if not result.ok:
+        loaded_after_failure, verify_reason = _launch_agent_loaded(action, runner)
+        if verify_reason:
+            return "", verify_reason
+        if loaded_after_failure:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+            return "", f"launchctl could not unload the user service: {detail}"
+    loaded_after, verify_reason = _launch_agent_loaded(action, runner)
+    if verify_reason:
+        return "", verify_reason
+    if loaded_after:
+        return "", "launchctl still reports the user service after bootout"
+    return "Unloaded with launchctl and moved plist to Trash", ""
+
+
+def _launch_agent_loaded(
+    action: LaunchAgentAction,
+    runner: CommandRunner,
+) -> tuple[bool, str]:
+    service_target = f"gui/{action.user_id}/{action.label}"
+    result = runner(
+        (MACOS_LAUNCHCTL, "print", service_target),
+        timeout=8,
+        parse_locale=True,
+    )
+    if result.ok:
+        return True, ""
+    if result.not_found or result.timed_out:
+        return False, "launchctl is unavailable or timed out"
+    detail = f"{result.stderr}\n{result.stdout}".casefold()
+    if result.returncode == 113 and "could not find service" in detail:
+        return False, ""
+    return False, "could not verify the current launchd service state"
 
 
 def _validate_git_target(target: PathSnapshot, runner: CommandRunner) -> str:
