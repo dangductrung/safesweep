@@ -135,7 +135,12 @@ def _parse_config(document: dict[str, Any], base: Path) -> AppConfig:
     if unknown:
         raise ConfigError(f"unknown [scan] keys: {', '.join(sorted(unknown))}")
     minimum_bytes = _bounded_int(scan_doc, "minimum_bytes", 1_048_576, 0, 1 << 50)
-    workers = _bounded_int(scan_doc, "workers", 4, 1, min(16, os.cpu_count() or 4))
+    workers_value = scan_doc.get("workers", 4)
+    if isinstance(workers_value, bool) or not isinstance(workers_value, int):
+        raise ConfigError("scan.workers must be an integer")
+    if workers_value < 1:
+        raise ConfigError("scan.workers must be at least 1")
+    workers = min(workers_value, min(16, os.cpu_count() or 4))
     stale_temp_days = _bounded_int(scan_doc, "stale_temp_days", 7, 1, 3650)
     stale_log_days = _bounded_int(scan_doc, "stale_log_days", 30, 1, 3650)
     excluded = _path_list(scan_doc.get("excluded_paths", []), "excluded_paths", base)

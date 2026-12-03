@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 
 import psutil
@@ -26,8 +28,18 @@ from safesweep.models import (
 )
 from safesweep.platforms import PlatformRoots, discover_roots
 from safesweep.rules import RuleMode, RuleSpec, rules_for
+from safesweep.safety import SafetyPolicy
 
 ProgressCallback = Callable[[str, int, int], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessInfo:
+    name: str
+    argv: tuple[str, ...] | None = None
+
+
+ProcessInventory = set[str] | set[ProcessInfo]
 
 
 @dataclass(slots=True)
@@ -51,7 +63,10 @@ def scan_system(
     started = utc_now()
     disk = read_disk_usage(actual_roots.home)
     specs = rules_for(actual_roots.kind)
-    running = process_names if process_names is not None else running_process_names()
+    inventory: ProcessInventory = (
+        process_names if process_names is not None else running_processes()
+    )
+    running = process_name_set(inventory)
     results: list[_RuleResult] = []
     total_steps = len(specs) + 1
 
@@ -59,7 +74,7 @@ def scan_system(
         max_workers=config.workers, thread_name_prefix="safesweep-scan"
     ) as pool:
         futures = {
-            pool.submit(_scan_rule, index, rule, actual_roots, config, running): index
+            pool.submit(_scan_rule, index, rule, actual_roots, config, inventory): index
             for index, rule in enumerate(specs)
         }
         for completed, future in enumerate(as_completed(futures), start=1):
@@ -142,6 +157,16 @@ def scan_system(
             )
 
     candidates = _deduplicate_targets(candidates)
+    policy = SafetyPolicy(actual_roots)
+    for candidate in candidates:
+        if candidate.action is ActionKind.TRASH:
+            for target in candidate.targets:
+                reason = policy.static_block_reason(
+                    target.path, allow_personal_folders=candidate.allow_personal_folders
+                )
+                if reason:
+                    candidate.blocked_reason = candidate.blocked_reason or reason
+                    break
     candidates.sort(key=_candidate_sort_key)
     for candidate in candidates:
         candidate.set_selected(
@@ -167,8 +192,12 @@ def read_disk_usage(path: Path) -> DiskUsage:
 
 
 def running_process_names() -> set[str]:
+    return process_name_set(running_processes())
+
+
+def running_processes() -> set[ProcessInfo]:
     ignored_pids = _safesweep_process_ids()
-    names: set[str] = set()
+    processes: set[ProcessInfo] = set()
     for process in psutil.process_iter(("name",)):
         if process.pid in ignored_pids:
             continue
@@ -177,8 +206,16 @@ def running_process_names() -> set[str]:
         except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
         if isinstance(value, str) and value:
-            names.add(_normalize_process(value))
-    return names
+            try:
+                argv = tuple(process.cmdline()) or None
+            except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+                argv = None
+            processes.add(ProcessInfo(value, argv))
+    return processes
+
+
+def process_name_set(inventory: ProcessInventory) -> set[str]:
+    return {_normalize_process(item if isinstance(item, str) else item.name) for item in inventory}
 
 
 def _safesweep_process_ids() -> set[int]:
@@ -192,7 +229,9 @@ def _safesweep_process_ids() -> set[int]:
             command = parent.cmdline()
         except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
-        if any(Path(argument).name.casefold() == "launch.py" for argument in command):
+        if any(
+            Path(argument).name.casefold() in {"launch.py", "safesweep"} for argument in command
+        ) or any(a == "-m" and b == "safesweep" for a, b in pairwise(command)):
             process_ids.add(parent.pid)
     return process_ids
 
@@ -202,7 +241,7 @@ def _scan_rule(
     rule: RuleSpec,
     roots: PlatformRoots,
     config: ScanConfig,
-    running: set[str],
+    running: ProcessInventory,
 ) -> _RuleResult:
     warnings: list[str] = []
     snapshots = []
@@ -246,7 +285,9 @@ def _scan_rule(
 
     if not snapshots:
         return _RuleResult(index, None, warnings)
-    blocked = _running_block(rule.processes, running)
+    blocked = _running_block(
+        rule.processes, running, rule.interpreter_markers, rule.match_any_script
+    )
     target_warnings = tuple(warning for snapshot in snapshots for warning in snapshot.warnings)
     candidate = Candidate(
         id=rule.id,
@@ -349,11 +390,107 @@ def _expand_pattern(pattern: Path) -> list[Path]:
     return [Path(match) for match in glob.iglob(text, recursive=False, include_hidden=True)]
 
 
-def _running_block(processes: tuple[str, ...], running: set[str]) -> str:
-    matches = sorted(
-        {_normalize_process(process) for process in processes}
-        & {_normalize_process(process) for process in running}
+_GENERIC_INTERPRETERS = frozenset({"node", "python", "java"})
+# Interpreter options that run inline code instead of a script: the tool cannot be identified.
+_INLINE_CODE_OPTIONS = frozenset({"-e", "--eval", "-p", "--print", "-c"})
+# Interpreter options whose value is a separate argument and must not be read as the script.
+_VALUE_OPTIONS = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "-W",
+        "-X",
+        "-cp",
+        "-classpath",
+        "--class-path",
+        "-jar",
+    }
+)
+
+
+def matching_processes(
+    processes: tuple[str, ...],
+    running: ProcessInventory,
+    markers: tuple[str, ...] = (),
+    match_any_script: bool = False,
+) -> list[str]:
+    """Return rule processes that are running.
+
+    A generic interpreter (node, python, java) counts only when its arguments name one of the
+    rule's markers. Unreadable arguments, inline code, and a bare interactive interpreter count
+    as matches so the check fails closed.
+    """
+
+    expected = {_normalize_process(process) for process in processes}
+    matches: set[str] = set()
+    for item in running:
+        info = ProcessInfo(item) if isinstance(item, str) else item
+        name = _normalize_process(info.name)
+        if name not in expected:
+            continue
+        if (
+            name in _GENERIC_INTERPRETERS
+            and markers
+            and not _interpreter_may_use_rule(info.argv, markers, match_any_script)
+        ):
+            continue
+        matches.add(name)
+    return sorted(matches)
+
+
+def _interpreter_may_use_rule(
+    argv: tuple[str, ...] | None, markers: tuple[str, ...], match_any_script: bool
+) -> bool:
+    if not argv:
+        return True
+    arguments = argv[1:]
+    script_found = False
+    skip_value = False
+    for argument in arguments:
+        if skip_value:
+            skip_value = False
+            continue
+        option = argument.partition("=")[0]
+        if option in _INLINE_CODE_OPTIONS:
+            return True
+        if argument == "-m" or not argument.startswith("-"):
+            script_found = True
+            break
+        skip_value = argument in _VALUE_OPTIONS
+    if not script_found and not any(option in {"-jar", "-cp", "-classpath"} for option in argv):
+        return True
+    if match_any_script:
+        return True
+    wanted = tuple(marker.casefold() for marker in markers)
+    return any(
+        token == marker or token.startswith((marker + "-", marker + "."))
+        for argument in arguments
+        for token in _argument_tokens(argument)
+        for marker in wanted
     )
+
+
+def _argument_tokens(argument: str) -> list[str]:
+    tokens: list[str] = []
+    for segment in re.split(r"[/\\:=;,]", argument.casefold()):
+        if segment:
+            tokens.append(segment)
+            tokens.extend(part for part in segment.split(".") if part)
+    return tokens
+
+
+def _running_block(
+    processes: tuple[str, ...],
+    running: ProcessInventory,
+    markers: tuple[str, ...] = (),
+    match_any_script: bool = False,
+) -> str:
+    matches = matching_processes(processes, running, markers, match_any_script)
     if not matches:
         return ""
     return "Close running process(es), then rescan: " + ", ".join(matches)
@@ -361,7 +498,8 @@ def _running_block(processes: tuple[str, ...], running: set[str]) -> str:
 
 def _normalize_process(name: str) -> str:
     normalized = Path(name).name.casefold().removesuffix(".exe")
-    return normalized.partition(" (")[0]
+    normalized = normalized.partition(" (")[0]
+    return "python" if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", normalized) else normalized
 
 
 def _excluded(path: Path, exclusions: Iterable[Path]) -> bool:

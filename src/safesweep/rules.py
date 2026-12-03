@@ -38,6 +38,9 @@ class RuleSpec:
     paths: tuple[RulePath, ...]
     platforms: tuple[PlatformKind, ...] = (PlatformKind.MACOS, PlatformKind.WINDOWS)
     processes: tuple[str, ...] = ()
+    interpreter_markers: tuple[str, ...] = ()
+    # A generic interpreter running any script blocks the rule, not only marker matches.
+    match_any_script: bool = False
     mode: RuleMode = RuleMode.WHOLE
     age_setting: str = ""
     advice: str = ""
@@ -63,6 +66,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("local_data", "npm-cache/_logs"),
         ),
         processes=("node", "node.exe", "npm", "npm.exe", "npx", "npx.exe"),
+        interpreter_markers=("npm-cli.js", "npx-cli.js", "npm", "npx"),
     ),
     RuleSpec(
         id="js-build-caches",
@@ -81,6 +85,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("home", ".parcel-cache"),
         ),
         processes=("node", "node.exe"),
+        interpreter_markers=("vite", "webpack", "turbo", "eslint", "prettier", "parcel"),
     ),
     RuleSpec(
         id="pnpm-store",
@@ -89,7 +94,10 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
         recommendation=Recommendation.REVIEW,
         action=ActionKind.TRASH,
         reason="The content-addressed pnpm store can be rebuilt from registries.",
-        impact="Existing projects may need a large package re-download on the next install.",
+        impact=(
+            "Projects may need downloads again. APFS clone blocks may remain shared with installs, "
+            "so space freed after emptying Trash may be much smaller than estimated."
+        ),
         paths=(
             RulePath("home", "Library/pnpm/store"),
             RulePath("home", ".local/share/pnpm/store"),
@@ -97,6 +105,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("local_data", "pnpm/store"),
         ),
         processes=("pnpm", "pnpm.exe", "node", "node.exe"),
+        interpreter_markers=("pnpm",),
     ),
     RuleSpec(
         id="yarn-cache",
@@ -113,6 +122,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("local_data", "Yarn/Cache"),
         ),
         processes=("yarn", "yarn.exe", "node", "node.exe"),
+        interpreter_markers=("yarn",),
     ),
     RuleSpec(
         id="python-tool-caches",
@@ -121,7 +131,10 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
         recommendation=Recommendation.RECOMMENDED,
         action=ActionKind.TRASH,
         reason="pip, uv, Poetry, Ruff, and mypy caches are downloaded or generated data.",
-        impact="Dependencies may download again and code analysis re-indexes once.",
+        impact=(
+            "Dependencies may download again. On APFS, uv cache clone blocks may remain shared "
+            "with installs, so space freed after emptying Trash may be much smaller than estimated."
+        ),
         paths=(
             RulePath("home", ".cache/pip"),
             RulePath("home", ".cache/uv"),
@@ -136,6 +149,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("local_data", "pypoetry/Cache"),
         ),
         processes=("python", "python3", "python.exe", "uv", "uv.exe"),
+        interpreter_markers=("pip", "uv", "poetry", "ruff", "mypy"),
     ),
     RuleSpec(
         id="go-build-cache",
@@ -182,6 +196,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("home", ".gradle/daemon"),
         ),
         processes=("java", "java.exe", "gradle", "gradle.exe"),
+        interpreter_markers=("gradle",),
     ),
     RuleSpec(
         id="maven-cache",
@@ -193,6 +208,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
         impact="Offline builds break and removed/private artifacts may be impossible to restore.",
         paths=(RulePath("home", ".m2/repository"),),
         processes=("java", "java.exe", "mvn", "mvn.exe"),
+        interpreter_markers=("maven", "plexus-classworlds"),
     ),
     RuleSpec(
         id="cargo-cache",
@@ -224,6 +240,7 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("local_data", "ms-playwright"),
         ),
         processes=("node", "node.exe", "playwright", "playwright.exe"),
+        interpreter_markers=("playwright",),
     ),
     RuleSpec(
         id="ml-model-caches",
@@ -242,6 +259,8 @@ COMMON_RULES: tuple[RuleSpec, ...] = (
             RulePath("home", ".keras/models"),
         ),
         processes=("python", "python3", "python.exe"),
+        interpreter_markers=("huggingface", "transformers", "torch", "tensorflow", "keras"),
+        match_any_script=True,
     ),
 )
 

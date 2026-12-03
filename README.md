@@ -145,7 +145,7 @@ On Windows, replace `./safesweep` with `.\safesweep.cmd` in every command.
 ./safesweep --deep
 ```
 
-This measures common personal folders but reports them as Advice only. Desktop, Documents, Downloads, media folders, and cloud storage are never selected for cleanup.
+This measures common personal folders but reports them as Advice only. Personal folders themselves, media folders, and cloud storage are never selected for cleanup.
 
 ### Generated project output
 
@@ -162,7 +162,11 @@ A project target is eligible only when all of these checks pass:
 4. The target is not a symlink or reparse point.
 5. The target is not source control state, an environment file, a key, a certificate, or credential-like data.
 
-Generated project output is classified as Review and is moved to Trash/Recycle Bin.
+Git worktrees and submodules with a `.git` file are also discovered. Generated project output is classified as Review and is moved to Trash/Recycle Bin.
+
+Projects in Desktop, Documents, or Downloads are cleanable only when their repository is under an explicitly named project root (`--project-root` or `project_roots`). Cloud roots and iCloud-synced Desktop or Documents remain protected.
+
+For generic Node, Python, and Java processes, cache blockers inspect the script or module being run for the relevant tool. Inline code (`-e`, `-c`) and unreadable arguments block conservatively.
 
 ## Scan coverage
 
@@ -194,7 +198,8 @@ Cleanup is offered only when all of the following are true:
 1. The plist is directly inside the current user's `~/Library/LaunchAgents`.
 2. The plist is owned by the current non-root user.
 3. The missing executable belongs to a top-level app bundle that is also absent from `/Applications` or `~/Applications`.
-4. The plist identity, contents, missing app evidence, and current launchd state pass preflight again.
+4. No app bundle with the same name is found within two levels of `/Applications` or `~/Applications`.
+5. The plist identity, contents, missing app evidence, and current launchd state pass preflight again.
 
 The item is classified as Review and is never preselected. Execution uses `/bin/launchctl bootout` for that exact user plist, verifies the label is no longer loaded, and then moves the plist to Trash. System agents/daemons, missing custom scripts, shared updaters, and stale background-database registrations remain Advice because app ownership is not proven or removal requires an app-specific uninstaller.
 
@@ -307,7 +312,7 @@ Tests use isolated temporary trees and injected Trash/command adapters. They do 
 
 ## Known limitations
 
-- Reported size is an estimate. Filesystem clones, compression, sparse files, live writes, and Trash retention can affect measured reclaimed space.
+- Reported size is an estimate. Details and JSON identify allocated bytes belonging to hard-linked files; APFS clones are not detected. Shared links or clone blocks, compression, sparse files, live writes, and Trash retention can reduce reclaimed space.
 - Folders requiring Full Disk Access or administrator privileges may be incomplete and remain blocked.
 - Browser and Electron scanning is limited to known cache subdirectories.
 - Windows-owned cleanup remains advice-only.

@@ -69,3 +69,7 @@ def run_command(
         stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else ""
         return CommandResult(argv, 124, stdout or "", stderr or "", timed_out=True)
     return CommandResult(argv, completed.returncode, completed.stdout, completed.stderr)
+
+
+def git_argv(*args: str) -> tuple[str, ...]:
+    return ("git", "-c", "core.fsmonitor=false", *args)

@@ -564,11 +564,13 @@ def scan_macos_background_items(
                 continue
 
             app_bundle = _direct_application_bundle(item.executable_path, roots)
+            relocated = _find_relocated_app(app_bundle.name, roots) if app_bundle else None
             confirmed_user_orphan = (
                 scope == "user"
                 and user_id > 0
                 and app_bundle is not None
                 and not os.path.lexists(app_bundle)
+                and relocated is None
             )
             digest = hashlib.sha256(
                 f"{scope}:{plist_path}".encode("utf-8", errors="surrogateescape")
@@ -624,6 +626,8 @@ def scan_macos_background_items(
                     "Use the owning application's uninstaller or reinstall it before removal. "
                     "SafeSweep never elevates or changes system launch directories."
                 )
+            if relocated is not None:
+                advice = f"an app with the same name exists at {relocated}; it may have moved"
             candidates.append(
                 Candidate(
                     id=f"mac-broken-launch-item-{digest}",
@@ -633,6 +637,7 @@ def scan_macos_background_items(
                     action=ActionKind.ADVICE,
                     reason=(
                         f"The launch plist points to a missing executable: {item.executable_path}"
+                        + (f"; {advice}" if relocated is not None else "")
                     ),
                     impact=impact,
                     targets=(snapshot,),
@@ -765,6 +770,9 @@ def validate_user_launch_agent_action(
         return "missing top-level application ownership is not proven"
     if os.path.lexists(app_bundle):
         return "parent application now exists; rescan required"
+    relocated = _find_relocated_app(app_bundle.name, roots)
+    if relocated is not None:
+        return f"an app with the same name exists at {relocated}; it may have moved"
     return ""
 
 
@@ -816,6 +824,22 @@ def _missing_background_registrations(
             )
         )
     return candidates
+
+
+def _find_relocated_app(name: str, roots: PlatformRoots) -> Path | None:
+    for root in (roots.volume_root / "Applications", roots.home / "Applications"):
+        if not root.is_dir() or root.is_symlink():
+            continue
+        for directory, dirs, _ in os.walk(root, followlinks=False):
+            current = Path(directory)
+            depth = len(current.relative_to(root).parts)
+            dirs[:] = [entry for entry in dirs if not (current / entry).is_symlink()]
+            for entry in dirs:
+                if depth < 2 and entry == name:
+                    return current / entry
+            if depth >= 2:
+                dirs[:] = []
+    return None
 
 
 def _direct_application_bundle(executable: Path, roots: PlatformRoots) -> Path | None:

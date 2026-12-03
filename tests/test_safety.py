@@ -62,6 +62,15 @@ def test_protected_personal_directory_is_blocked(roots_factory) -> None:
     assert "protected area" in failure.reason
 
 
+def test_personal_exception_keeps_sensitive_roots_protected(roots_factory) -> None:
+    roots = roots_factory(PlatformKind.MACOS)
+    for folder in ("Pictures", ".ssh"):
+        target = write_sized(roots.home / folder / "project" / "output.bin")
+        snapshot = snapshot_path(target, allowed_root=roots.home)
+        assert snapshot is not None
+        assert SafetyPolicy(roots).validate_snapshot(snapshot, allow_personal_folders=True)
+
+
 def test_macos_file_provider_temp_variants_are_protected(roots_factory) -> None:
     roots = roots_factory(PlatformKind.MACOS)
     target = write_sized(roots.temp / "com.apple.fileproviderd.session" / "cloud-state.bin").parent

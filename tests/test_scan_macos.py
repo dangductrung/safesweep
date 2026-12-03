@@ -17,6 +17,7 @@ from safesweep.scan_macos import (
     parse_swap_used,
     scan_macos_background_items,
     scan_macos_special,
+    validate_user_launch_agent_action,
 )
 
 _CURRENT_ID = "11111111-1111-4111-8111-111111111111"
@@ -144,6 +145,24 @@ def test_confirmed_orphan_user_launch_agent_is_review_cleanup(roots_factory) -> 
         f"gui/{os.getuid()}",
         str(plist_path.absolute()),
     )
+
+
+def test_relocated_app_blocks_orphan_at_scan_and_revalidation(roots_factory) -> None:
+    if os.getuid() == 0:
+        pytest.skip("launch-agent cleanup is intentionally disabled for root")
+    roots = roots_factory(PlatformKind.MACOS)
+    plist = roots.home / "Library" / "LaunchAgents" / "example.plist"
+    executable = roots.volume_root / "Applications" / "Foo.app" / "Contents" / "MacOS" / "Foo"
+    _write_launch_plist(plist, "example", executable)
+    candidates, _ = scan_macos_background_items(roots, ScanConfig(), runner=_background_runner(""))
+    action = candidates[0].launch_agent_action
+    assert action is not None
+    relocated = roots.home / "Applications" / "Utilities" / "Foo.app"
+    relocated.mkdir(parents=True)
+    assert str(relocated) in validate_user_launch_agent_action(action, roots)
+    candidates, _ = scan_macos_background_items(roots, ScanConfig(), runner=_background_runner(""))
+    assert candidates[0].action is ActionKind.ADVICE
+    assert str(relocated) in candidates[0].reason
 
 
 def test_ambiguous_user_and_system_launch_items_remain_advice(roots_factory) -> None:

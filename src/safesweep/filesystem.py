@@ -3,10 +3,17 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from safesweep.models import PathSnapshot
+
+
+@dataclass(slots=True)
+class _LinkedFile:
+    allocated: int
+    link_count: int
+    seen_inside: int = 0
 
 
 @dataclass(slots=True)
@@ -16,6 +23,7 @@ class _Measurement:
     latest_mtime_ns: int = 0
     partial: bool = False
     warnings: list[str] | None = None
+    linked_files: dict[tuple[int, int], _LinkedFile] = field(default_factory=dict)
 
     def warn(self, message: str) -> None:
         self.partial = True
@@ -23,6 +31,22 @@ class _Measurement:
             self.warnings = []
         if len(self.warnings) < 20:
             self.warnings.append(message)
+
+    def count_link(self, identity: tuple[int, int], item_stat: os.stat_result) -> None:
+        linked = self.linked_files.get(identity)
+        if linked is None:
+            linked = _LinkedFile(_allocated_bytes(item_stat), item_stat.st_nlink)
+            self.linked_files[identity] = linked
+        linked.seen_inside += 1
+
+    def shared_bytes(self) -> int:
+        """Bytes of hard-linked files that keep a link outside the measured tree."""
+
+        return sum(
+            linked.allocated
+            for linked in self.linked_files.values()
+            if linked.link_count > linked.seen_inside
+        )
 
 
 def snapshot_path(
@@ -63,6 +87,8 @@ def snapshot_path(
     seen_links: set[tuple[int, int]] = set()
     if stat.S_ISREG(root_stat.st_mode) and root_stat.st_ino:
         seen_links.add((root_stat.st_dev, root_stat.st_ino))
+        if root_stat.st_nlink > 1:
+            measurement.count_link((root_stat.st_dev, root_stat.st_ino), root_stat)
 
     if stat.S_ISDIR(root_stat.st_mode):
         _measure_tree(
@@ -79,6 +105,7 @@ def snapshot_path(
         path=target,
         allowed_root=allowed_root.absolute(),
         bytes_used=measurement.bytes_used,
+        shared_bytes=measurement.shared_bytes(),
         file_count=measurement.file_count,
         latest_mtime_ns=measurement.latest_mtime_ns,
         device=root_stat.st_dev,
@@ -140,6 +167,8 @@ def _measure_tree(
                 if not stat.S_ISREG(mode):
                     continue
                 identity = (item_stat.st_dev, item_stat.st_ino)
+                if item_stat.st_ino and item_stat.st_nlink > 1:
+                    measurement.count_link(identity, item_stat)
                 if item_stat.st_ino and identity in seen_links:
                     continue
                 if item_stat.st_ino:

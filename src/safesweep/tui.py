@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any, ClassVar
 
 from rich.text import Text
@@ -120,6 +121,7 @@ class CleanupPlanScreen(ModalScreen[bool]):
         self.cleanup_callable = cleanup_callable
         self.completed = False
         self.executing = False
+        self.preflight_closed = False
 
     def compose(self) -> ComposeResult:
         irreversible = any(candidate.irreversible for candidate in self.candidates)
@@ -145,13 +147,14 @@ class CleanupPlanScreen(ModalScreen[bool]):
                 show_row_labels=False,
                 id="plan-table",
             )
-            yield Static("", id="plan-result")
+            yield Static("Running safety preflight…", id="plan-result")
             with Horizontal(id="plan-buttons"):
                 yield Button("Cancel", id="cancel-plan")
                 yield Button(
                     "Execute reviewed plan",
                     id="execute-plan",
                     variant="error" if irreversible else "warning",
+                    disabled=True,
                 )
 
     def on_mount(self) -> None:
@@ -203,14 +206,28 @@ class CleanupPlanScreen(ModalScreen[bool]):
                     str(target.path),
                     key=f"{candidate.id}:target:{index}",
                 )
-        failures = preflight_cleanup(self.candidates, self.roots)
-        if failures:
+        self.run_preflight_worker()
+
+    @work(thread=True, exclusive=True, group="preflight")
+    def run_preflight_worker(self) -> None:
+        try:
+            failures = preflight_cleanup(self.candidates, self.roots)
+            message = "; ".join(f.reason for f in failures)
+        except Exception as error:
+            message = str(error) or type(error).__name__
+        with suppress(RuntimeError):
+            self.app.call_from_thread(self._preflight_finished, message)
+
+    def _preflight_finished(self, message: str) -> None:
+        if self.preflight_closed or not self.is_mounted:
+            return
+        if message:
             self.query_one("#plan-result", Static).update(
-                Text(
-                    "Preflight blocked: " + "; ".join(f.reason for f in failures), style="bold red"
-                )
+                Text("Preflight blocked: " + message, style="bold red")
             )
-            self.query_one("#execute-plan", Button).disabled = True
+        else:
+            self.query_one("#plan-result", Static).update("")
+            self.query_one("#execute-plan", Button).disabled = False
 
     @on(Button.Pressed)
     def button_pressed(self, event: Button.Pressed) -> None:
@@ -226,6 +243,7 @@ class CleanupPlanScreen(ModalScreen[bool]):
         if self.executing:
             self.notify("Cleanup is still running", severity="warning")
             return
+        self.preflight_closed = True
         self.dismiss(self.completed)
 
     def action_stay_on_plan(self) -> None:
@@ -677,6 +695,11 @@ def _candidate_detail_text(candidate: Candidate, *, full: bool) -> Text:
     text.append(format_bytes(candidate.estimated_bytes), "bold")
     if candidate.partial:
         text.append(" | PARTIAL ESTIMATE", "bold yellow")
+    if candidate.shared_bytes:
+        text.append(
+            f"\nOf which {format_bytes(candidate.shared_bytes)} is hard-linked "
+            "elsewhere and will not be freed"
+        )
     text.append("\n\nWhy: ", "bold")
     text.append(candidate.reason)
     text.append("\n\nImpact: ", "bold")
