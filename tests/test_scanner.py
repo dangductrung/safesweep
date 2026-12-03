@@ -9,11 +9,66 @@ from conftest import write_sized
 import safesweep.scanner as scanner_module
 from safesweep.config import ScanConfig
 from safesweep.models import ActionKind, PlatformKind, Recommendation
-from safesweep.scanner import scan_system
+from safesweep.scanner import ProcessInfo, matching_processes, scan_system
 
 
 def _candidate(report, identifier: str):
     return next(candidate for candidate in report.candidates if candidate.id == identifier)
+
+
+def _blocks(processes, argv, markers, *, match_any_script=False) -> bool:
+    name = argv[0].rsplit("/", 1)[-1] if argv else "node"
+    running = {ProcessInfo(name, argv)}
+    return bool(matching_processes(processes, running, markers, match_any_script))
+
+
+def test_interpreter_process_arguments_distinguish_tools() -> None:
+    npm = ("node", "npm")
+    markers = ("npm-cli.js", "npm", "npx")
+    assert not _blocks(npm, ("node", "/x/some-cli.js"), markers)
+    assert _blocks(npm, ("node", "/x/npm-cli.js"), markers)
+    assert matching_processes(npm, {ProcessInfo("node")}, markers)
+    python = ("python", "uv")
+    assert _blocks(python, ("python3.12", "-m", "pip"), ("pip",))
+    assert not _blocks(python, ("python3.12", "other_app.py"), ("pip",))
+    assert _blocks(python, ("Python", "-c", "x"), ("pip",))
+
+
+def test_always_on_node_servers_do_not_block_package_caches() -> None:
+    npm = ("node", "npm")
+    markers = ("npm-cli.js", "npm", "npx")
+    language_server = ("node", "--max-old-space-size=4096", "/x/server.js", "--stdio")
+    assert not _blocks(npm, language_server, markers)
+    assert not _blocks(npm, ("node", "-r", "/x/register.js", "/x/agent.js", "-c", "cfg"), markers)
+    assert _blocks(npm, ("node", "--no-warnings", "/opt/homebrew/bin/npm", "install"), markers)
+    assert _blocks(npm, ("node", "--eval=require('x')"), markers)
+    assert _blocks(npm, ("node",), markers)
+
+
+def test_generic_interpreters_match_tool_specific_arguments() -> None:
+    js = ("node",)
+    js_markers = ("vite", "webpack")
+    assert _blocks(js, ("node", "/x/npm/bin/npx-cli.js", "vite"), js_markers)
+    assert _blocks(js, ("node", "/x/node_modules/vite/bin/vite.js", "dev"), js_markers)
+    assert not _blocks(js, ("node", "/x/vitest-runner.js"), js_markers)
+    gradle_daemon = (
+        "java",
+        "-Xmx2g",
+        "-cp",
+        "/u/.gradle/wrapper/dists/gradle-8.5/lib/gradle-launcher-8.5.jar",
+        "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+    )
+    assert _blocks(("java",), gradle_daemon, ("gradle",))
+    assert not _blocks(("java",), ("java", "-jar", "/x/server.jar"), ("gradle",))
+    maven = ("java", "-classpath", "/m/boot/plexus-classworlds-2.7.0.jar", "Launcher")
+    assert _blocks(("java",), maven, ("maven", "plexus-classworlds"))
+
+
+def test_any_script_rules_block_on_every_interpreter_script() -> None:
+    ml = ("python",)
+    argv = ("python3.12", "/x/app.py")
+    assert not _blocks(ml, argv, ("torch",))
+    assert _blocks(ml, argv, ("torch",), match_any_script=True)
 
 
 def _age_tree(path: Path, days: int) -> None:

@@ -4,7 +4,7 @@ import hashlib
 import os
 from pathlib import Path, PurePosixPath
 
-from safesweep.commands import CommandRunner, run_command
+from safesweep.commands import CommandRunner, git_argv, run_command
 from safesweep.config import ScanConfig
 from safesweep.filesystem import path_is_link_or_reparse, snapshot_path
 from safesweep.models import ActionKind, Candidate, PathSnapshot, Recommendation
@@ -59,6 +59,36 @@ def scan_projects(
         candidate, repo_warnings = _scan_repository(repo, config, runner)
         warnings.extend(repo_warnings)
         if candidate is not None:
+            resolved = repo.resolve()
+            explicit = any(
+                resolved == root.resolve() or _is_descendant(resolved, root.resolve())
+                for root in config.project_roots
+            )
+            cloud = any(
+                resolved == root.resolve() or _is_descendant(resolved, root.resolve())
+                for root in roots.cloud_roots
+            )
+            personal = next(
+                (
+                    name
+                    for name in ("Desktop", "Documents", "Downloads")
+                    if resolved == (roots.home / name).resolve()
+                    or _is_descendant(resolved, (roots.home / name).resolve())
+                ),
+                None,
+            )
+            synced = bool(
+                personal in ("Desktop", "Documents")
+                and (
+                    roots.home / "Library/Mobile Documents/com~apple~CloudDocs" / personal
+                ).exists()
+            )
+            candidate.allow_personal_folders = explicit and not cloud and not synced
+            if personal and not candidate.allow_personal_folders:
+                candidate.blocked_reason = (
+                    "Personal folder is cloud-synced or not explicitly configured; "
+                    "name the project root explicitly or move the repository."
+                )
             candidates.append(candidate)
     return candidates, warnings
 
@@ -71,7 +101,7 @@ def _discover_repositories(
     for scan_root in roots:
         if not scan_root.is_dir() or _is_excluded(scan_root, excluded_paths):
             continue
-        for directory, child_dirs, _files in os.walk(scan_root, topdown=True, followlinks=False):
+        for directory, child_dirs, files in os.walk(scan_root, topdown=True, followlinks=False):
             current = Path(directory)
             depth = len(current.relative_to(scan_root).parts)
             child_dirs[:] = [
@@ -81,8 +111,18 @@ def _discover_repositories(
                 and not path_is_link_or_reparse(current / name)
                 and not _is_excluded(current / name, excluded_paths)
             ]
-            if ".git" in child_dirs:
-                child_dirs.remove(".git")
+            git_dir = ".git" in child_dirs
+            git_file = False
+            marker = current / ".git"
+            if ".git" in files and not path_is_link_or_reparse(marker):
+                try:
+                    with marker.open(encoding="utf-8", errors="replace") as handle:
+                        git_file = handle.read(7) == "gitdir:"
+                except OSError:
+                    pass
+            if git_dir or git_file:
+                if git_dir:
+                    child_dirs.remove(".git")
                 key = os.path.normcase(os.path.abspath(current))
                 if key not in seen:
                     seen.add(key)
@@ -97,8 +137,7 @@ def _scan_repository(
 ) -> tuple[Candidate | None, list[str]]:
     warnings: list[str] = []
     ignored = runner(
-        (
-            "git",
+        git_argv(
             "-C",
             str(repo),
             "ls-files",
@@ -144,14 +183,14 @@ def _scan_repository(
     for target in sorted(selected_paths.values()):
         relative_text = target.relative_to(repo).as_posix()
         ignored_check = runner(
-            ("git", "-C", str(repo), "check-ignore", "-q", "--", relative_text),
+            git_argv("-C", str(repo), "check-ignore", "-q", "--", relative_text),
             timeout=5,
             parse_locale=True,
         )
         if not ignored_check.ok:
             continue
         tracked = runner(
-            ("git", "-C", str(repo), "ls-files", "--error-unmatch", "--", relative_text),
+            git_argv("-C", str(repo), "ls-files", "--error-unmatch", "--", relative_text),
             timeout=5,
             parse_locale=True,
         )

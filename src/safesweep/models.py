@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -67,6 +68,7 @@ class PathSnapshot:
     latest_mtime_ns: int
     device: int
     inode: int
+    shared_bytes: int = 0
     excluded_paths: tuple[Path, ...] = ()
     partial: bool = False
     warnings: tuple[str, ...] = ()
@@ -76,6 +78,7 @@ class PathSnapshot:
         return {
             "path": rendered,
             "bytes": self.bytes_used,
+            "shared_bytes": self.shared_bytes,
             "files": self.file_count,
             "partial": self.partial,
             "warnings": list(self.warnings),
@@ -149,6 +152,7 @@ class Candidate:
     warnings: tuple[str, ...] = ()
     verify_no_open_files: bool = False
     verify_git_ignored: bool = False
+    allow_personal_folders: bool = False
     selected: bool = False
 
     def __post_init__(self) -> None:
@@ -168,6 +172,10 @@ class Candidate:
                 or self.targets[0].path != self.launch_agent_action.plist_path
             ):
                 raise ValueError("launch-agent cleanup requires its exact plist target")
+
+    @property
+    def shared_bytes(self) -> int:
+        return sum(target.shared_bytes for target in self.targets)
 
     @property
     def cleanable(self) -> bool:
@@ -200,6 +208,7 @@ class Candidate:
             "impact": self.impact,
             "advice": self.advice,
             "estimated_bytes": self.estimated_bytes,
+            "shared_bytes": self.shared_bytes,
             "blocked_reason": self.blocked_reason or None,
             "processes": list(self.processes),
             "warnings": list(self.warnings),
@@ -336,7 +345,7 @@ def _redact_mapping(value: dict[str, Any], home: Path) -> dict[str, Any]:
 
 def _redact_value(value: Any, home: Path) -> Any:
     if isinstance(value, str):
-        return value.replace(str(home), "~")
+        return re.sub(re.escape(str(home)) + r"(?=[/\\]|$)", lambda _: "~", value)
     if isinstance(value, dict):
         return {key: _redact_value(item, home) for key, item in value.items()}
     if isinstance(value, list):

@@ -15,6 +15,7 @@ from safesweep.commands import (
     MACOS_LSOF,
     MACOS_XCRUN,
     CommandRunner,
+    git_argv,
     run_command,
 )
 from safesweep.models import (
@@ -31,12 +32,19 @@ from safesweep.models import (
 )
 from safesweep.platforms import PlatformRoots
 from safesweep.receipts import save_receipt
+from safesweep.rules import rules_for
 from safesweep.safety import SafetyFailure, SafetyPolicy
 from safesweep.scan_macos import parse_simctl_runtimes, validate_user_launch_agent_action
-from safesweep.scanner import read_disk_usage, running_process_names
+from safesweep.scanner import (
+    ProcessInventory,
+    matching_processes,
+    process_name_set,
+    read_disk_usage,
+    running_processes,
+)
 
 TrashFunction = Callable[[str], None]
-ProcessProvider = Callable[[], set[str]]
+ProcessProvider = Callable[[], ProcessInventory]
 
 
 class UnsafePlanError(RuntimeError):
@@ -50,12 +58,12 @@ def preflight_cleanup(
     roots: PlatformRoots,
     *,
     runner: CommandRunner = run_command,
-    process_provider: ProcessProvider = running_process_names,
+    process_provider: ProcessProvider = running_processes,
 ) -> list[SafetyFailure]:
     failures = SafetyPolicy(roots).validate_plan(candidates)
     running = process_provider()
     for candidate in candidates:
-        active = _active_processes(candidate, running)
+        active = _active_processes(candidate, running, roots)
         if active:
             failures.append(
                 SafetyFailure(
@@ -69,7 +77,7 @@ def preflight_cleanup(
                 if reason:
                     failures.append(SafetyFailure(target.path, reason))
         if candidate.action is ActionKind.MANAGER:
-            reason = _validate_manager(candidate, roots, runner, running)
+            reason = _validate_manager(candidate, roots, runner, process_name_set(running))
             if reason:
                 failures.append(SafetyFailure(Path(candidate.title), reason))
         elif candidate.action is ActionKind.TRASH:
@@ -110,7 +118,7 @@ def execute_cleanup(
     *,
     runner: CommandRunner = run_command,
     trash: TrashFunction = _send2trash,
-    process_provider: ProcessProvider = running_process_names,
+    process_provider: ProcessProvider = running_processes,
     receipt_directory: Path | None = None,
 ) -> tuple[CleanupReceipt, Path]:
     if not candidates:
@@ -133,7 +141,7 @@ def execute_cleanup(
         elif candidate.action is ActionKind.MANAGER:
             current_failures = policy.validate_plan([candidate])
             current_running = process_provider()
-            reason = _validate_manager(candidate, roots, runner, current_running)
+            reason = _validate_manager(candidate, roots, runner, process_name_set(current_running))
             if reason:
                 current_failures.append(SafetyFailure(Path(candidate.title), reason))
             if current_failures:
@@ -208,7 +216,9 @@ def _execute_trash(
     moved_bytes = 0
     errors: list[str] = []
     for target in candidate.targets:
-        failure = policy.validate_snapshot(target)
+        failure = policy.validate_snapshot(
+            target, allow_personal_folders=candidate.allow_personal_folders
+        )
         if failure:
             errors.append(f"{target.path}: {failure.reason}")
             continue
@@ -231,7 +241,7 @@ def _execute_trash(
                 errors.append(f"{target.path}: target is in use")
                 continue
         if candidate.processes:
-            active = _active_processes(candidate, process_provider())
+            active = _active_processes(candidate, process_provider(), policy.roots)
             if active:
                 errors.append("running process started before cleanup: " + ", ".join(active))
                 break
@@ -332,7 +342,7 @@ def _validate_git_target(target: PathSnapshot, runner: CommandRunner) -> str:
     if not (repository / ".git").exists():
         return "project repository metadata disappeared; rescan required"
     tracked = runner(
-        ("git", "-C", str(repository), "ls-files", "--error-unmatch", "--", relative),
+        git_argv("-C", str(repository), "ls-files", "--error-unmatch", "--", relative),
         timeout=8,
         parse_locale=True,
     )
@@ -341,7 +351,7 @@ def _validate_git_target(target: PathSnapshot, runner: CommandRunner) -> str:
     if tracked.not_found or tracked.timed_out or tracked.returncode != 1:
         return "could not prove that the project target remains untracked"
     ignored = runner(
-        ("git", "-C", str(repository), "check-ignore", "-q", "--", relative),
+        git_argv("-C", str(repository), "check-ignore", "-q", "--", relative),
         timeout=8,
         parse_locale=True,
     )
@@ -600,16 +610,15 @@ def _new_run_id() -> str:
     return f"{timestamp}-{secrets.token_hex(4)}"
 
 
-def _active_processes(candidate: Candidate, running: set[str]) -> list[str]:
-    return sorted(
-        {_normalize_process(process) for process in candidate.processes}
-        & {_normalize_process(process) for process in running}
+def _active_processes(
+    candidate: Candidate, running: ProcessInventory, roots: PlatformRoots
+) -> list[str]:
+    rule = next((rule for rule in rules_for(roots.kind) if rule.id == candidate.id), None)
+    if rule is None:
+        return matching_processes(candidate.processes, running)
+    return matching_processes(
+        candidate.processes, running, rule.interpreter_markers, rule.match_any_script
     )
-
-
-def _normalize_process(name: str) -> str:
-    normalized = Path(name).name.casefold().removesuffix(".exe")
-    return normalized.partition(" (")[0]
 
 
 def _valid_uuid(value: str) -> bool:

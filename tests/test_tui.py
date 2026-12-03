@@ -216,3 +216,51 @@ async def test_tui_cannot_review_stale_selection_during_rescan(roots_factory) ->
             release.set()
         await pilot.pause(0.2)
         assert not app.scanning
+
+
+@pytest.mark.asyncio
+async def test_preflight_worker_keeps_cancel_responsive(roots_factory, monkeypatch) -> None:
+    roots = roots_factory(PlatformKind.MACOS)
+    report = _fixture_report(roots)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_preflight(*args):
+        started.set()
+        release.wait(timeout=3)
+        return []
+
+    monkeypatch.setattr("safesweep.tui.preflight_cleanup", slow_preflight)
+    app = SafeSweepApp(roots=roots, config=ScanConfig(), initial_report=report)
+    async with app.run_test(size=(150, 44)) as pilot:
+        await pilot.press("c")
+        await pilot.pause(0.1)
+        try:
+            assert started.is_set()
+            assert app.screen.query_one("#execute-plan", Button).disabled
+            await pilot.press("escape")
+            assert not isinstance(app.screen, CleanupPlanScreen)
+        finally:
+            release.set()
+        await pilot.pause(0.1)
+
+
+@pytest.mark.asyncio
+async def test_preflight_enables_execute_after_completion(roots_factory, monkeypatch) -> None:
+    roots = roots_factory(PlatformKind.MACOS)
+    report = _fixture_report(roots)
+    release = threading.Event()
+
+    def slow_preflight(*args):
+        release.wait(timeout=3)
+        return []
+
+    monkeypatch.setattr("safesweep.tui.preflight_cleanup", slow_preflight)
+    app = SafeSweepApp(roots=roots, config=ScanConfig(), initial_report=report)
+    async with app.run_test(size=(150, 44)) as pilot:
+        await pilot.press("c")
+        await pilot.pause(0.1)
+        assert app.screen.query_one("#execute-plan", Button).disabled
+        release.set()
+        await pilot.pause(0.2)
+        assert not app.screen.query_one("#execute-plan", Button).disabled

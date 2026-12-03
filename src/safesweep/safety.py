@@ -24,7 +24,34 @@ class SafetyPolicy:
         self.roots = roots
         self.protected_roots = _protected_roots(roots)
 
-    def validate_snapshot(self, snapshot: PathSnapshot) -> SafetyFailure | None:
+    def static_block_reason(self, path: Path, *, allow_personal_folders: bool = False) -> str:
+        if path == self.roots.home:
+            return "the home directory is always protected"
+        if any(part.casefold() == ".git" for part in path.parts):
+            return "Git metadata is always protected"
+        resolved = path.resolve(strict=False)
+        if allow_personal_folders:
+            for name in ("Desktop", "Documents"):
+                personal = (self.roots.home / name).resolve(strict=False)
+                synced = self.roots.home / "Library/Mobile Documents/com~apple~CloudDocs" / name
+                if synced.exists() and (resolved == personal or _is_descendant(resolved, personal)):
+                    return f"iCloud-synced personal folder is protected: {personal}"
+        for protected in self.protected_roots:
+            if (
+                allow_personal_folders
+                and protected not in self.roots.cloud_roots
+                and protected
+                in {self.roots.home / name for name in ("Desktop", "Documents", "Downloads")}
+            ):
+                continue
+            root = protected.resolve(strict=False)
+            if resolved == root or _is_descendant(resolved, root):
+                return f"protected area: {protected}"
+        return ""
+
+    def validate_snapshot(
+        self, snapshot: PathSnapshot, *, allow_personal_folders: bool = False
+    ) -> SafetyFailure | None:
         path = snapshot.path
         allowed = snapshot.allowed_root
         if snapshot.partial:
@@ -67,10 +94,9 @@ class SafetyPolicy:
             return SafetyFailure(path, f"cannot resolve target safely: {error}")
         if not _is_descendant(resolved, resolved_allowed):
             return SafetyFailure(path, "target escapes its built-in allowlist root")
-        for protected in self.protected_roots:
-            protected_resolved = protected.resolve(strict=False)
-            if resolved == protected_resolved or _is_descendant(resolved, protected_resolved):
-                return SafetyFailure(path, f"protected area: {protected}")
+        reason = self.static_block_reason(path, allow_personal_folders=allow_personal_folders)
+        if reason:
+            return SafetyFailure(path, reason)
         current = snapshot_path(
             path,
             allowed_root=allowed,
@@ -112,7 +138,9 @@ class SafetyPolicy:
                             failures.append(failure)
                 continue
             for target in candidate.targets:
-                failure = self.validate_snapshot(target)
+                failure = self.validate_snapshot(
+                    target, allow_personal_folders=candidate.allow_personal_folders
+                )
                 if failure:
                     failures.append(failure)
                     continue
